@@ -174,6 +174,12 @@ func NewFit(_ context.Context, plArgs runtime.Object, h fwk.Handle, fts feature.
 		return nil, fmt.Errorf("scoring strategy %s is not supported", strategy)
 	}
 
+	scorer := scorePlugin(args)
+	scorer.enableDRAExtendedResource = fts.EnableDRAExtendedResource
+	if fts.EnableDRAExtendedResource {
+		scorer.draManager = h.SharedDRAManager()
+	}
+
 	return &Fit{
 		ignoredResources:                sets.New(args.IgnoredResources...),
 		ignoredResourceGroups:           sets.New(args.IgnoredResourceGroups...),
@@ -183,7 +189,7 @@ func NewFit(_ context.Context, plArgs runtime.Object, h fwk.Handle, fts feature.
 		handle:                          h,
 		enablePodLevelResources:         fts.EnablePodLevelResources,
 		enableDRAExtendedResource:       fts.EnableDRAExtendedResource,
-		resourceAllocationScorer:        *scorePlugin(args),
+		resourceAllocationScorer:        *scorer,
 	}, nil
 }
 

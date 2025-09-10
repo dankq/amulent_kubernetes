@@ -193,3 +193,8 @@ var availableAllocators = []struct {
 		},
 	},
 }
+
+// NodeMatches wraps stable.NodeMatches from internal/stable to make it available to other packages.
+func NodeMatches(node *v1.Node, nodeNameToMatch string, allNodesMatch bool, nodeSelector *v1.NodeSelector) (bool, error) {
+	return stable.NodeMatches(node, nodeNameToMatch, allNodesMatch, nodeSelector)
+}
