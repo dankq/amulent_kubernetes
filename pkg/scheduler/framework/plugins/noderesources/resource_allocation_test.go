@@ -17,12 +17,23 @@ limitations under the License.
 package noderesources
 
 import (
+	"context"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-
+	apiruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/dynamic-resource-allocation/resourceslice/tracker"
+	"k8s.io/klog/v2/ktesting"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/dynamicresources"
+	st "k8s.io/kubernetes/pkg/scheduler/testing"
 	"k8s.io/kubernetes/pkg/scheduler/util"
+	"k8s.io/kubernetes/pkg/scheduler/util/assumecache"
 )
 
 func TestResourceAllocationScorerCalculateRequests(t *testing.T) {
@@ -235,6 +246,105 @@ func TestResourceAllocationScorerCalculateRequests(t *testing.T) {
 					t.Errorf("expected %s = %d, got %d", n, exp, got)
 				}
 			}
+		})
+	}
+}
+
+func TestCalculateResourceAllocatableRequest(t *testing.T) {
+	nodeName := "resource-node"
+	driverName := "test-driver"
+	extendedResource := v1.ResourceName(extendedResourceName)
+
+	tests := map[string]struct {
+		enableDRAExtendedResource bool
+		node                      *v1.Node
+		objects                   []apiruntime.Object
+		podRequest                int64
+		expectedAllocatable       int64
+		expectedRequested         int64
+	}{
+		"device-plugin-resource-feature-disabled": {
+			enableDRAExtendedResource: false,
+			node:                      st.MakeNode().Name(nodeName).Capacity(map[v1.ResourceName]string{extendedResource: "4"}).Obj(),
+			podRequest:                1,
+			expectedAllocatable:       4,
+			expectedRequested:         1,
+		},
+		"device-plugin-resource-feature-enabled": {
+			enableDRAExtendedResource: true,
+			node:                      st.MakeNode().Name(nodeName).Capacity(map[v1.ResourceName]string{extendedResource: "4"}).Obj(),
+			podRequest:                1,
+			expectedAllocatable:       4,
+			expectedRequested:         1,
+		},
+		"DRA-backed-resource": {
+			enableDRAExtendedResource: true,
+			node:                      st.MakeNode().Name(nodeName).Obj(),
+			objects: []apiruntime.Object{
+				deviceClassWithExtendResourceName,
+				st.MakeResourceSlice(nodeName, driverName).Device("device-1").Obj(),
+			},
+			podRequest:          1,
+			expectedAllocatable: 1,
+			expectedRequested:   1,
+		},
+		"DRA-backed-resource-no-slices": {
+			enableDRAExtendedResource: true,
+			node:                      st.MakeNode().Name(nodeName).Obj(),
+			objects:                   []apiruntime.Object{deviceClassWithExtendResourceName},
+			podRequest:                1,
+			expectedAllocatable:       0,
+			expectedRequested:         0,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			// Setup environment, create required objects
+			logger, tCtx := ktesting.NewTestContext(t)
+			tCtx, cancel := context.WithCancel(tCtx)
+			defer cancel()
+
+			client := fake.NewClientset(tc.objects...)
+			informerFactory := informers.NewSharedInformerFactory(client, 0)
+			resourceSliceTrackerOpts := tracker.Options{
+				SliceInformer: informerFactory.Resource().V1().ResourceSlices(),
+				TaintInformer: informerFactory.Resource().V1alpha3().DeviceTaintRules(),
+				ClassInformer: informerFactory.Resource().V1().DeviceClasses(),
+				KubeClient:    client,
+			}
+			resourceSliceTracker, err := tracker.StartTracker(tCtx, resourceSliceTrackerOpts)
+			require.NoError(t, err, "couldn't start resource slice tracker")
+			draManager := dynamicresources.NewDRAManager(
+				tCtx,
+				assumecache.NewAssumeCache(
+					logger,
+					informerFactory.Resource().V1().ResourceClaims().Informer(),
+					"resource claim",
+					"",
+					nil),
+				resourceSliceTracker,
+				informerFactory)
+
+			informerFactory.Start(tCtx.Done())
+			t.Cleanup(func() {
+				// Now we can wait for all goroutines to stop.
+				informerFactory.Shutdown()
+			})
+			informerFactory.WaitForCacheSync(tCtx.Done())
+
+			scorer := &resourceAllocationScorer{
+				enableDRAExtendedResource: tc.enableDRAExtendedResource,
+				draManager:                draManager,
+			}
+
+			nodeInfo := framework.NewNodeInfo()
+			nodeInfo.SetNode(tc.node)
+
+			// Test calculateResourceAllocatableRequest API
+			allocatable, requested := scorer.calculateResourceAllocatableRequest(tCtx, nodeInfo, extendedResource, tc.podRequest)
+			assert.Equal(t, tc.expectedAllocatable, allocatable)
+			assert.Equal(t, tc.expectedRequested, requested)
 		})
 	}
 }
